@@ -1,0 +1,48 @@
+name: Build Windows Executable
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout tinyasr-voice
+        uses: actions/checkout@v4
+        with:
+          path: tinyasr-voice
+
+      - name: Sparse-clone dkaraush/tinyasr (source only)
+        shell: bash
+        run: |
+          git clone --depth=1 --filter=blob:none --no-checkout https://github.com/dkaraush/tinyasr.git tinyasr
+          git -C tinyasr sparse-checkout init --cone
+          git -C tinyasr sparse-checkout set src include
+          git -C tinyasr checkout
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tinyasr-voice
+
+      - name: Run unit tests
+        working-directory: tinyasr-voice
+        run: cargo test
+
+      - name: Build release executable
+        working-directory: tinyasr-voice
+        run: cargo build --release
+
+      - name: Upload tinyasr-voice-windows-x64
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinyasr-voice-windows-x64
+          path: |
+            tinyasr-voice/target/release/tinyasr-voice.exe
+            tinyasr-voice/README.md
+            tinyasr-voice/setup.ps1

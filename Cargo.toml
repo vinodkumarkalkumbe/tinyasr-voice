@@ -1,0 +1,29 @@
+[package]
+name = "tinyasr-voice"
+version = "0.1.0"
+edition = "2024"
+description = "Offline desktop voice dictation for English, Marathi, and Hindi powered by tinyasr"
+license = "Apache-2.0"
+
+[dependencies]
+tinyasr = { path = "../tinyasr" }
+tao = "0.31"
+wry = "0.48"
+tray-icon = "0.19"
+cpal = "0.15"
+global-hotkey = "0.6"
+arboard = "3.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+directories = "5"
+flate2 = "1"
+ureq = { version = "2", features = ["tls"] }
+hound = "3.5"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+enigo = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
