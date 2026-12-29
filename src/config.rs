@@ -202,3 +202,131 @@ pub fn save_history(entries: &[HistoryEntry]) -> Result<(), String> {
     fs::write(&path, json)
         .map_err(|e| format!("Failed to write history {}: {e}", path.display()))
 }
+
+pub fn export_dir() -> PathBuf {
+    if let Some(user_dirs) = directories::UserDirs::new() {
+        if let Some(dl) = user_dirs.download_dir() {
+            return dl.to_path_buf();
+        }
+        if let Some(docs) = user_dirs.document_dir() {
+            return docs.to_path_buf();
+        }
+    }
+    data_dir()
+}
+
+pub fn sanitize_export_filename(name: &str) -> String {
+    let base = std::path::Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("tinyasr-dictations.txt");
+    let cleaned: String = base
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "tinyasr-dictations.txt".to_string()
+    } else if trimmed.to_ascii_lowercase().ends_with(".txt") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.txt")
+    }
+}
+
+pub fn write_export_file(filename: &str, content: &str) -> Result<PathBuf, String> {
+    let dir = export_dir();
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create export folder {}: {e}", dir.display()))?;
+    let safe_name = sanitize_export_filename(filename);
+    let path = dir.join(safe_name);
+    #[cfg(target_os = "windows")]
+    let final_content = content.replace("\r\n", "\n").replace('\n', "\r\n");
+    #[cfg(not(target_os = "windows"))]
+    let final_content = content.to_string();
+    fs::write(&path, final_content.as_bytes())
+        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Formats history entries chronologically (oldest -> newest) with UTC timestamps (used by CLI --export).
+pub fn format_history_export(entries: &[HistoryEntry]) -> String {
+    let mut ordered: Vec<&HistoryEntry> = entries.iter().collect();
+    ordered.sort_by_key(|e| (e.timestamp, e.id));
+
+    let mut out = String::new();
+    out.push_str("TinyASR Voice — Exported Dictations\n");
+    out.push_str(&format!("Exported (UTC): {}\n", format_unix_utc(now_unix())));
+    out.push_str(&format!("Total entries: {}\n", ordered.len()));
+    out.push_str("============================================================\n\n");
+
+    for entry in ordered {
+        let lang_name = match entry.lang.to_ascii_lowercase().as_str() {
+            l if l.starts_with("mr") => "मराठी (Marathi)",
+            l if l.starts_with("hi") => "हिंदी (Hindi)",
+            _ => "English",
+        };
+        out.push_str(&format!(
+            "[{} UTC] [{}] ({:.1}s)\n{}\n\n",
+            format_unix_utc(entry.timestamp),
+            lang_name,
+            entry.duration_sec,
+            entry.text.trim()
+        ));
+    }
+    out
+}
+
+/// Howard Hinnant civil_from_days UTC formatter: YYYY-MM-DD HH:MM:SS.
+pub fn format_unix_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hour = sod / 3_600;
+    let min = (sod % 3_600) / 60;
+    let sec = sod % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sanitize_export_filename() {
+        assert_eq!(sanitize_export_filename("../../evil:name?.txt"), "evil_name_.txt");
+        assert_eq!(sanitize_export_filename("dictations"), "dictations.txt");
+    }
+
+    #[test]
+    fn test_format_unix_utc() {
+        assert_eq!(format_unix_utc(0), "1970-01-01 00:00:00");
+        assert_eq!(format_unix_utc(1_767_049_071), "2025-12-29 22:57:51");
+    }
+
+    #[test]
+    fn test_format_history_export() {
+        let entries = vec![
+            HistoryEntry { id: 2, timestamp: 1_767_049_071, lang: "mr".into(), text: "नमस्कार".into(), duration_sec: 1.5, pasted: true, confidence: None },
+            HistoryEntry { id: 1, timestamp: 1_767_049_000, lang: "en".into(), text: "Hello".into(), duration_sec: 1.2, pasted: true, confidence: None },
+        ];
+        let txt = format_history_export(&entries);
+        assert!(txt.contains("Total entries: 2"));
+        assert!(txt.find("Hello").unwrap() < txt.find("नमस्कार").unwrap());
+        assert!(txt.contains("मराठी (Marathi)"));
+    }
+}

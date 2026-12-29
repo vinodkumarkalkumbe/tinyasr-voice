@@ -181,6 +181,7 @@
     box-shadow: var(--shadow);
   }
   .banner.error { border-left-color: var(--rec); }
+  .banner.ok { border-left-color: var(--ok); }
   .banner-head {
     display: flex;
     align-items: center;
@@ -728,7 +729,21 @@
 
     <div class="section-head">
       <div class="section-title" id="historyTitle">Recent Dictations</div>
-      <button class="mini-btn" id="clearHistoryBtn">Clear All</button>
+      <div class="btn-group">
+        <button class="mini-btn" id="exportHistoryBtn" disabled>Export TXT</button>
+        <button class="mini-btn" id="clearHistoryBtn" disabled>Clear All</button>
+      </div>
+    </div>
+    <div class="banner ok hidden" id="exportBanner">
+      <div class="banner-head">
+        <div class="banner-title" id="exportBannerTitle">Exported dictations</div>
+        <div class="btn-group">
+          <button class="btn" id="openExportFileBtn">Open File</button>
+          <button class="btn" id="showExportFolderBtn">Show Folder</button>
+          <button class="mini-btn" id="dismissExportBtn">Dismiss</button>
+        </div>
+      </div>
+      <div class="banner-desc" id="exportBannerPath" style="word-break:break-all"></div>
     </div>
     <div class="history-list" id="historyList"></div>
   </main>
@@ -932,10 +947,54 @@
     return code.toUpperCase();
   }
 
+  function pad2(n) { return String(n).padStart(2, '0'); }
+
+  function formatDateTimeLocal(ts) {
+    const d = ts ? new Date(ts * 1000) : new Date();
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  }
+
+  function exportLangName(code) {
+    if (!code) return 'English';
+    const c = code.toLowerCase();
+    if (c.startsWith('mr')) return 'मराठी (Marathi)';
+    if (c.startsWith('hi')) return 'हिंदी (Hindi)';
+    return 'English';
+  }
+
+  function buildExportText(items) {
+    const ordered = [...items].sort((a, b) => ((a.timestamp || 0) - (b.timestamp || 0)) || ((a.id || 0) - (b.id || 0)));
+    const lines = [
+      'TinyASR Voice — Exported Dictations',
+      `Exported: ${formatDateTimeLocal()}`,
+      `Total entries: ${ordered.length}`,
+      '============================================================',
+      '',
+    ];
+    for (const item of ordered) {
+      const dur = Number(item.duration_sec || 0).toFixed(1);
+      lines.push(`[${formatDateTimeLocal(item.timestamp)}] [${exportLangName(item.lang)}] (${dur}s)`);
+      lines.push(String(item.text || '').trim());
+      lines.push('');
+    }
+    return lines.join('\n');
+  }
+
+  function exportFilename() {
+    const d = new Date();
+    return `tinyasr-dictations-${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}_${pad2(d.getHours())}-${pad2(d.getMinutes())}-${pad2(d.getSeconds())}.txt`;
+  }
+
   function formatStamp(ts) {
     if (!ts) return '';
     try {
-      return new Date(ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      return new Date(ts * 1000).toLocaleString([], {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
     } catch { return ''; }
   }
 
@@ -1084,6 +1143,8 @@
     if (titleEl) {
       titleEl.textContent = items.length ? `Recent Dictations (${items.length})` : 'Recent Dictations';
     }
+    $('exportHistoryBtn').disabled = !items.length;
+    $('clearHistoryBtn').disabled = !items.length;
     if (!items.length) {
       list.innerHTML = `<div class="empty-state">No dictations yet. Press your shortcut or click the mic button to start.</div>`;
       return;
@@ -1235,6 +1296,12 @@
       $('errorDesc').textContent = msg;
       $('errorBanner').classList.remove('hidden');
     },
+    onExported(info) {
+      const count = info && info.count ? info.count : 0;
+      $('exportBannerTitle').textContent = `Exported ${count} dictation${count === 1 ? '' : 's'} to text file`;
+      $('exportBannerPath').textContent = (info && info.path) || '';
+      $('exportBanner').classList.remove('hidden');
+    },
     toast(msg) { showToast(msg); },
   };
 
@@ -1259,6 +1326,17 @@
   $('copyBtn').addEventListener('click', () => { send('copy_text', { text: state.transcript }); showToast('Copied to clipboard'); });
   $('pasteBtn').addEventListener('click', () => { send('paste_text', { text: state.transcript }); showToast('Pasted to active control'); });
   $('clearBtn').addEventListener('click', () => send('clear_transcript'));
+  $('exportHistoryBtn').addEventListener('click', () => {
+    const items = Array.isArray(state.history) ? state.history : [];
+    if (!items.length) return;
+    send('export_history', {
+      filename: exportFilename(),
+      content: buildExportText(items),
+    });
+  });
+  $('openExportFileBtn').addEventListener('click', () => send('open_exported', { reveal: false }));
+  $('showExportFolderBtn').addEventListener('click', () => send('open_exported', { reveal: true }));
+  $('dismissExportBtn').addEventListener('click', () => $('exportBanner').classList.add('hidden'));
   $('clearHistoryBtn').addEventListener('click', () => send('clear_history'));
 
   $('themeBtn').addEventListener('click', () => {

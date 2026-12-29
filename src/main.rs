@@ -113,6 +113,7 @@ struct AppState {
     tick_stop: Option<Arc<AtomicBool>>,
     overlay_hide_gen: u64,
     next_hist_id: u64,
+    last_exported_path: Option<PathBuf>,
     ui_ready: bool,
     wayland: bool,
 }
@@ -144,6 +145,7 @@ fn handle_cli(args: &[String]) -> Option<i32> {
                tinyasr-voice --lang auto|en|mr|hi          Switch language on running instance\n\
                tinyasr-voice --quit                        Quit running instance\n\
                tinyasr-voice --download-models             Download required speech models\n\
+               tinyasr-voice --export <file.txt>           Export saved dictations with timestamps\n\
                tinyasr-voice --transcribe <file.wav> [--lang auto|en|mr|hi] [--beam 4]\n\
                                                            Transcribe a WAV file headlessly (JSON output)"
         );
@@ -238,6 +240,27 @@ fn handle_cli(args: &[String]) -> Option<i32> {
         });
         println!("{}", serde_json::to_string_pretty(&json).unwrap_or_default());
         return Some(0);
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--export") {
+        let Some(out_path) = args.get(pos + 1) else {
+            eprintln!("Usage: tinyasr-voice --export <output.txt>");
+            return Some(1);
+        };
+        let entries = config::load_history();
+        let text = config::format_history_export(&entries);
+        #[cfg(target_os = "windows")]
+        let text = text.replace('\n', "\r\n");
+        return match std::fs::write(out_path, text.as_bytes()) {
+            Ok(()) => {
+                println!("Exported {} entries to {out_path}", entries.len());
+                Some(0)
+            }
+            Err(e) => {
+                eprintln!("Failed to export to {out_path}: {e}");
+                Some(1)
+            }
+        };
     }
 
     // IPC control commands targeting an already-running instance.
@@ -408,6 +431,7 @@ fn run_gui(start_hidden: bool) {
         tick_stop: None,
         overlay_hide_gen: 0,
         next_hist_id,
+        last_exported_path: None,
         ui_ready: false,
         wayland,
     };
@@ -648,6 +672,53 @@ fn handle_ui_msg(
                 show_error(main_wv, &e);
             }
             push_state(state, main_wv);
+        }
+        "export_history" => {
+            if state.history.is_empty() {
+                toast(main_wv, "No dictations to export");
+                return;
+            }
+            let filename = v
+                .get("filename")
+                .and_then(|s| s.as_str())
+                .unwrap_or("tinyasr-dictations.txt");
+            let fallback_content;
+            let content = match v.get("content").and_then(|s| s.as_str()) {
+                Some(c) if !c.trim().is_empty() => c,
+                _ => {
+                    fallback_content = config::format_history_export(&state.history);
+                    &fallback_content
+                }
+            };
+            match config::write_export_file(filename, content) {
+                Ok(path) => {
+                    let path_str = path.display().to_string();
+                    let count = state.history.len();
+                    state.last_exported_path = Some(path);
+                    let payload = serde_json::json!({
+                        "path": path_str,
+                        "count": count,
+                    });
+                    if let Ok(json) = serde_json::to_string(&payload) {
+                        let safe = escape_js_json(json);
+                        eval_script_logged(
+                            main_wv,
+                            "onExported",
+                            &format!("window.__tinyasr && window.__tinyasr.onExported({safe});"),
+                        );
+                    }
+                    toast(main_wv, &format!("Exported {count} dictation(s) to TXT"));
+                }
+                Err(e) => show_error(main_wv, &e),
+            }
+        }
+        "open_exported" => {
+            let reveal = v.get("reveal").and_then(|b| b.as_bool()).unwrap_or(false);
+            if let Some(ref path) = state.last_exported_path {
+                if let Err(e) = open_exported_path(path, reveal) {
+                    show_error(main_wv, &e);
+                }
+            }
         }
         "refresh_devices" => {
             state.cached_devices = AudioCapture::list_input_devices();
@@ -1375,5 +1446,50 @@ fn build_webview(builder: WebViewBuilder<'_>, window: &Window, name: &str) -> wr
         builder
             .build(window)
             .unwrap_or_else(|e| panic!("Failed to create {name} webview: {e}"))
+    }
+}
+
+fn open_exported_path(path: &std::path::Path, reveal: bool) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("Exported file not found: {}", path.display()));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if reveal {
+            std::process::Command::new("explorer.exe")
+                .arg(format!("/select,{}", path.display()))
+                .spawn()
+                .map_err(|e| format!("Failed to open Explorer: {e}"))?;
+        } else {
+            std::process::Command::new("cmd.exe")
+                .args(["/C", "start", "", &path.display().to_string()])
+                .spawn()
+                .map_err(|e| format!("Failed to open file: {e}"))?;
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if reveal {
+            cmd.arg("-R");
+        }
+        cmd.arg(path)
+            .spawn()
+            .map_err(|e| format!("Failed to open file: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = if reveal {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Failed to open path: {e}"))?;
+        Ok(())
     }
 }
