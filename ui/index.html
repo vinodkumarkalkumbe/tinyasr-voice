@@ -996,17 +996,24 @@
 
     // Stage metadata
     const sc = (config && config.shortcut) || 'Ctrl+Shift+Space';
-    $('shortcutBadge').textContent = sc;
     $('cancelBtn').classList.toggle('hidden', phase !== 'listening');
     $('timerLabel').classList.toggle('hidden', phase !== 'listening');
     $('timerLabel').textContent = fmtTime(elapsed_sec);
 
+    const stageHint = $('stageHint');
+    stageHint.textContent = '';
     if (phase === 'listening') {
-      $('stageHint').innerHTML = `Listening… press <span class="kbd">${sc}</span> or Stop to finish`;
+      const kbd = document.createElement('span');
+      kbd.className = 'kbd';
+      kbd.textContent = sc;
+      stageHint.append('Listening… press ', kbd, ' or Stop to finish');
     } else if (phase === 'processing') {
-      $('stageHint').textContent = 'Running full-context second pass…';
+      stageHint.textContent = 'Running full-context second pass…';
     } else {
-      $('stageHint').innerHTML = `Press <span class="kbd">${sc}</span> from any app to dictate &amp; paste`;
+      const kbd = document.createElement('span');
+      kbd.className = 'kbd';
+      kbd.textContent = sc;
+      stageHint.append('Press ', kbd, ' from any app to dictate & paste');
     }
 
     renderTranscript();
