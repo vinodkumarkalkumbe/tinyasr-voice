@@ -88,7 +88,7 @@ struct UiStateSnapshot<'a> {
     history: &'a [HistoryEntry],
     models: Vec<models::ModelStatus>,
     models_dir: String,
-    devices: Vec<audio::AudioDeviceInfo>,
+    devices: &'a [audio::AudioDeviceInfo],
     wayland: bool,
     hotkey_ok: bool,
     hotkey_error: Option<&'a str>,
@@ -97,6 +97,7 @@ struct UiStateSnapshot<'a> {
 struct AppState {
     config: AppConfig,
     history: Vec<HistoryEntry>,
+    cached_devices: Vec<audio::AudioDeviceInfo>,
     phase: Phase,
     detected_lang: String,
     transcript: String,
@@ -332,7 +333,7 @@ fn run_gui(start_hidden: bool) {
     // Build main window.
     let main_window = WindowBuilder::new()
         .with_title("TinyASR Voice")
-        .with_inner_size(LogicalSize::new(660.0, 680.0))
+        .with_inner_size(LogicalSize::new(680.0, 740.0))
         .with_min_inner_size(LogicalSize::new(460.0, 520.0))
         .with_visible(!start_hidden)
         .build(&event_loop)
@@ -386,9 +387,12 @@ fn run_gui(start_hidden: bool) {
         Phase::MissingModels
     };
 
+    let cached_devices = AudioCapture::list_input_devices();
+
     let mut state = AppState {
         config: cfg,
         history,
+        cached_devices,
         phase: initial_phase,
         detected_lang: initial_detected,
         transcript: String::new(),
@@ -454,6 +458,7 @@ fn run_gui(start_hidden: bool) {
                     IpcCommand::Show => {
                         main_window.set_visible(true);
                         main_window.set_focus();
+                        push_state(&state, &main_webview);
                     }
                     IpcCommand::SetLang(l) => {
                         if let Some(m) = LanguageMode::from_str(&l) {
@@ -474,6 +479,7 @@ fn run_gui(start_hidden: bool) {
                     } else if id == tray.id_show {
                         main_window.set_visible(true);
                         main_window.set_focus();
+                        push_state(&state, &main_webview);
                     } else if id == tray.id_lang_auto {
                         set_language(&mut state, LanguageMode::Auto, &main_webview, &tray);
                     } else if id == tray.id_lang_en {
@@ -531,7 +537,7 @@ fn run_gui(start_hidden: bool) {
                 AppEvent::Session(ev) => match ev {
                     SessionEvent::DetectedLang { lang, prob: _ } => {
                         state.detected_lang = lang;
-                        push_state(&state, &main_webview);
+                        update_transcript(&main_webview, &state.transcript, &state.detected_lang, state.is_partial);
                         update_overlay(&overlay_webview, "listening", &state.transcript, &state.detected_lang, elapsed_sec(&state));
                     }
                     SessionEvent::Partial { text, lang } => {
@@ -539,7 +545,7 @@ fn run_gui(start_hidden: bool) {
                             state.transcript = text;
                             state.is_partial = true;
                             state.detected_lang = lang;
-                            push_state(&state, &main_webview);
+                            update_transcript(&main_webview, &state.transcript, &state.detected_lang, true);
                             update_overlay(&overlay_webview, "listening", &state.transcript, &state.detected_lang, elapsed_sec(&state));
                         }
                     }
@@ -630,16 +636,21 @@ fn handle_ui_msg(
         "delete_history" => {
             if let Some(id) = v.get("id").and_then(|n| n.as_u64()) {
                 state.history.retain(|h| h.id != id);
-                config::save_history(&state.history);
+                if let Err(e) = config::save_history(&state.history) {
+                    show_error(main_wv, &e);
+                }
                 push_state(state, main_wv);
             }
         }
         "clear_history" => {
             state.history.clear();
-            config::save_history(&state.history);
+            if let Err(e) = config::save_history(&state.history) {
+                show_error(main_wv, &e);
+            }
             push_state(state, main_wv);
         }
         "refresh_devices" => {
+            state.cached_devices = AudioCapture::list_input_devices();
             push_state(state, main_wv);
         }
         "update_config" => {
@@ -980,7 +991,9 @@ fn finish_listening(
             state.next_hist_id += 1;
             state.history.insert(0, entry);
             state.history.truncate(state.config.max_history);
-            config::save_history(&state.history);
+            if let Err(e) = config::save_history(&state.history) {
+                show_error(main_wv, &e);
+            }
 
             push_state(state, main_wv);
 
@@ -1021,6 +1034,10 @@ fn run_transcription_worker(
     let mut silence_since_speech: usize = 0;
     let mut auto_stop_sent = false;
 
+    let initial_lang = match mode {
+        LanguageMode::Auto => normalize_lang(&fallback_lang).to_string(),
+        m => m.as_str().to_string(),
+    };
     let mut locked_lang: Option<String> = match mode {
         LanguageMode::Auto => None,
         m => Some(m.as_str().to_string()),
@@ -1028,9 +1045,11 @@ fn run_transcription_worker(
     let mut locked_prob: Option<f32> = None;
     let mut lid_stage: usize = 0;
 
-    let mut session = locked_lang
-        .as_deref()
-        .and_then(|l| engine.start_session(l, beam, &context_bias).ok());
+    // Start streaming session immediately (even in Auto mode, using the last detected
+    // language) so the user sees live words right away; tinylid seamlessly rebuilds it
+    // if a different language is detected.
+    let mut active_session_lang = initial_lang.clone();
+    let mut session = engine.start_session(&active_session_lang, beam, &context_bias).ok();
     let mut committed: Vec<Word> = Vec::new();
     let mut partial: Vec<Word> = Vec::new();
     let mut last_partial_emit = Instant::now();
@@ -1069,6 +1088,8 @@ fn run_transcription_worker(
                 let speech_sec = speech_samples as f32 / SAMPLE_RATE as f32;
                 let silence_sec = silence_since_speech as f32 / SAMPLE_RATE as f32;
 
+                let mut rebuilt_session = false;
+
                 // Auto-detect language in Auto mode at progressive speech checkpoints.
                 if mode == LanguageMode::Auto && lid_stage < LID_AT.len() {
                     let (target_sec, min_prob) = LID_AT[lid_stage];
@@ -1087,35 +1108,43 @@ fn run_transcription_worker(
                                     lang: det_lang.clone(),
                                     prob,
                                 }));
-                                // Start/rebuild streaming session with already captured audio.
-                                committed.clear();
-                                partial.clear();
-                                session = engine.start_session(&det_lang, beam, &context_bias).ok();
-                                if let Some(ref mut s) = session {
-                                    let events = s.push(&pcm);
-                                    apply_session_events(&mut committed, &mut partial, events);
+                                if det_lang != active_session_lang {
+                                    active_session_lang = det_lang.clone();
+                                    committed.clear();
+                                    partial.clear();
+                                    last_preview_text.clear();
+                                    session = engine.start_session(&active_session_lang, beam, &context_bias).ok();
+                                    if let Some(ref mut s) = session {
+                                        let events = s.push(&pcm);
+                                        apply_session_events(&mut committed, &mut partial, events);
+                                    }
+                                    rebuilt_session = true;
                                 }
                             }
                         }
                     }
-                } else if let Some(ref mut s) = session {
+                }
+
+                // Always push new audio into the streaming session (previously skipped in Auto mode!).
+                if !rebuilt_session
+                    && let Some(ref mut s) = session
+                {
                     let events = s.push(&chunk);
                     apply_session_events(&mut committed, &mut partial, events);
                 }
 
-                // Emit live streaming preview throttled to ~8 Hz.
-                if let Some(ref lang) = locked_lang
-                    && last_partial_emit.elapsed() >= Duration::from_millis(120)
-                {
+                // Emit live streaming preview throttled to ~10 Hz.
+                if last_partial_emit.elapsed() >= Duration::from_millis(100) {
                     let mut all = committed.clone();
                     all.extend(partial.iter().cloned());
                     let preview = format_words(&all);
                     if !preview.is_empty() && preview != last_preview_text {
                         last_preview_text = preview.clone();
                         last_partial_emit = Instant::now();
+                        let display_lang = locked_lang.clone().unwrap_or_else(|| active_session_lang.clone());
                         let _ = proxy.send_event(AppEvent::Session(SessionEvent::Partial {
                             text: preview,
-                            lang: lang.clone(),
+                            lang: display_lang,
                         }));
                     }
                 }
@@ -1145,7 +1174,7 @@ fn run_transcription_worker(
 
     if pcm.len() < (SAMPLE_RATE as usize) / 5 || speech_sec < 0.12 {
         let _ = proxy.send_event(AppEvent::Session(SessionEvent::Finished(Ok(TranscriptResult {
-            lang: locked_lang.unwrap_or_else(|| normalize_lang(&fallback_lang).to_string()),
+            lang: locked_lang.unwrap_or_else(|| active_session_lang.clone()),
             text: String::new(),
             confidence: locked_prob,
             duration_sec,
@@ -1164,7 +1193,7 @@ fn run_transcription_worker(
                 }
             }
             None => (
-                locked_lang.unwrap_or_else(|| normalize_lang(&fallback_lang).to_string()),
+                locked_lang.unwrap_or_else(|| active_session_lang.clone()),
                 locked_prob,
             ),
         },
@@ -1197,6 +1226,17 @@ fn spawn_load_engine(threads: usize, use_paragraphs: bool, proxy: EventLoopProxy
     });
 }
 
+fn eval_script_logged(wv: &wry::WebView, label: &str, script: &str) {
+    if let Err(e) = wv.evaluate_script(script) {
+        eprintln!("WebView eval_script ({label}) failed: {e}");
+    }
+}
+
+fn escape_js_json(json: String) -> String {
+    json.replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 fn push_state(state: &AppState, main_wv: &wry::WebView) {
     if !state.ui_ready {
         return;
@@ -1212,13 +1252,37 @@ fn push_state(state: &AppState, main_wv: &wry::WebView) {
         history: &state.history,
         models: models::status_all(),
         models_dir: config::models_dir().display().to_string(),
-        devices: AudioCapture::list_input_devices(),
+        devices: &state.cached_devices,
         wayland: state.wayland,
         hotkey_ok: state.hotkey.is_supported() && state.hotkey_error.is_none(),
         hotkey_error: state.hotkey_error.as_deref(),
     };
-    if let Ok(json) = serde_json::to_string(&snap) {
-        let _ = main_wv.evaluate_script(&format!("window.__tinyasr && window.__tinyasr.setState({json});"));
+    match serde_json::to_string(&snap) {
+        Ok(json) => {
+            let safe = escape_js_json(json);
+            eval_script_logged(
+                main_wv,
+                "setState",
+                &format!("window.__tinyasr && window.__tinyasr.setState({safe});"),
+            );
+        }
+        Err(e) => eprintln!("Failed to serialize UI state: {e}"),
+    }
+}
+
+fn update_transcript(main_wv: &wry::WebView, text: &str, lang: &str, is_partial: bool) {
+    let payload = serde_json::json!({
+        "transcript": text,
+        "detected_lang": lang,
+        "is_partial": is_partial,
+    });
+    if let Ok(json) = serde_json::to_string(&payload) {
+        let safe = escape_js_json(json);
+        eval_script_logged(
+            main_wv,
+            "setTranscript",
+            &format!("window.__tinyasr && window.__tinyasr.setTranscript({safe});"),
+        );
     }
 }
 
@@ -1230,7 +1294,12 @@ fn update_overlay(overlay_wv: &wry::WebView, phase: &str, text: &str, lang: &str
         "elapsed": elapsed,
     });
     if let Ok(json) = serde_json::to_string(&payload) {
-        let _ = overlay_wv.evaluate_script(&format!("window.__overlay && window.__overlay.update({json});"));
+        let safe = escape_js_json(json);
+        eval_script_logged(
+            overlay_wv,
+            "overlay.update",
+            &format!("window.__overlay && window.__overlay.update({safe});"),
+        );
     }
 }
 

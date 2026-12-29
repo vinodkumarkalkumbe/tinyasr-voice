@@ -191,12 +191,14 @@ pub fn load_history() -> Vec<HistoryEntry> {
         .unwrap_or_default()
 }
 
-pub fn save_history(entries: &[HistoryEntry]) {
+pub fn save_history(entries: &[HistoryEntry]) -> Result<(), String> {
     let path = history_path();
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create history dir {}: {e}", parent.display()))?;
     }
-    if let Ok(json) = serde_json::to_string_pretty(entries) {
-        let _ = fs::write(path, json);
-    }
+    let json = serde_json::to_string_pretty(entries)
+        .map_err(|e| format!("Failed to serialize history: {e}"))?;
+    fs::write(&path, json)
+        .map_err(|e| format!("Failed to write history {}: {e}", path.display()))
 }
