@@ -550,12 +550,18 @@ fn run_gui(start_hidden: bool) {
                     if state.phase == Phase::Listening {
                         let rms = state.rms.lock().map(|g| *g).unwrap_or(0.0);
                         let elapsed = state.listen_started.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
-                        let _ = main_webview.evaluate_script(&format!(
-                            "window.__tinyasr && window.__tinyasr.setLevel({rms:.4}, {elapsed:.2});"
-                        ));
-                        let _ = overlay_webview.evaluate_script(&format!(
-                            "window.__overlay && window.__overlay.level({rms:.4}, {elapsed:.2});"
-                        ));
+                        if state.config.max_listen_sec > 0 && elapsed >= state.config.max_listen_sec as f32 {
+                            let limit = state.config.max_listen_sec;
+                            stop_listening(&mut state, &main_webview, &overlay_webview, &tray);
+                            toast(&main_webview, &format!("Auto-stopped at {limit}s limit"));
+                        } else {
+                            let _ = main_webview.evaluate_script(&format!(
+                                "window.__tinyasr && window.__tinyasr.setLevel({rms:.4}, {elapsed:.2});"
+                            ));
+                            let _ = overlay_webview.evaluate_script(&format!(
+                                "window.__overlay && window.__overlay.level({rms:.4}, {elapsed:.2});"
+                            ));
+                        }
                     }
                 }
                 AppEvent::Session(ev) => match ev {
@@ -782,6 +788,9 @@ fn apply_config_patch(
     if let Some(v) = patch.get("auto_stop_silence_sec").and_then(|v| v.as_f64()) {
         state.config.auto_stop_silence_sec = (v as f32).clamp(0.0, 10.0);
     }
+    if let Some(v) = patch.get("max_listen_sec").and_then(|v| v.as_u64()) {
+        state.config.max_listen_sec = (v as u32).min(3600);
+    }
     if let Some(v) = patch.get("beam_width").and_then(|v| v.as_u64()) {
         state.config.beam_width = (v as usize).clamp(1, 8);
     }
@@ -887,6 +896,7 @@ fn start_listening(
     let fallback_lang = state.config.last_detected_lang.clone();
     let beam = state.config.beam_width;
     let silence_sec = state.config.auto_stop_silence_sec;
+    let max_listen_sec = state.config.max_listen_sec;
     let bias = state.config.context_bias.clone();
     let p_worker = proxy.clone();
 
@@ -898,6 +908,7 @@ fn start_listening(
             fallback_lang,
             beam,
             silence_sec,
+            max_listen_sec,
             bias,
             p_worker,
         );
@@ -1095,9 +1106,11 @@ fn run_transcription_worker(
     fallback_lang: String,
     beam: usize,
     auto_stop_silence_sec: f32,
+    max_listen_sec: u32,
     context_bias: String,
     proxy: EventLoopProxy<AppEvent>,
 ) {
+    let max_samples = (max_listen_sec > 0).then(|| (max_listen_sec as usize) * (SAMPLE_RATE as usize));
     let mut pcm: Vec<f32> = Vec::with_capacity(SAMPLE_RATE as usize * 15);
     let mut vad_state = engine.new_vad_state();
     let mut vad_pending: Vec<f32> = Vec::with_capacity(512);
@@ -1141,7 +1154,21 @@ fn run_transcription_worker(
                 if chunk.is_empty() {
                     continue;
                 }
-                pcm.extend_from_slice(&chunk);
+                if auto_stop_sent {
+                    continue;
+                }
+                if let Some(cap) = max_samples {
+                    if pcm.len() >= cap {
+                        auto_stop_sent = true;
+                        let _ = proxy.send_event(AppEvent::Session(SessionEvent::AutoStop));
+                        continue;
+                    }
+                    let remain = cap - pcm.len();
+                    let take = chunk.len().min(remain);
+                    pcm.extend_from_slice(&chunk[..take]);
+                } else {
+                    pcm.extend_from_slice(&chunk);
+                }
 
                 // Silero VAD expects 512-sample chunks at 16 kHz.
                 vad_pending.extend_from_slice(&chunk);
@@ -1220,12 +1247,20 @@ fn run_transcription_worker(
                     }
                 }
 
-                // Auto-stop on silence after user has actually spoken.
-                if !auto_stop_sent
-                    && auto_stop_silence_sec > 0.0
+                // Auto-stop on:
+                // 1) hard max listening duration (e.g. 60s),
+                // 2) post-speech silence after user has spoken, or
+                // 3) 12s with no speech detected at all (prevents mic staying open if triggered silently).
+                let total_audio_sec = pcm.len() as f32 / SAMPLE_RATE as f32;
+                let hit_max = max_samples.is_some_and(|cap| pcm.len() >= cap);
+                let hit_post_speech_silence = auto_stop_silence_sec > 0.0
                     && speech_sec >= 0.45
-                    && silence_sec >= auto_stop_silence_sec
-                {
+                    && silence_sec >= auto_stop_silence_sec;
+                let hit_no_speech_timeout = auto_stop_silence_sec > 0.0
+                    && speech_sec < 0.45
+                    && total_audio_sec >= 12.0;
+
+                if !auto_stop_sent && (hit_max || hit_post_speech_silence || hit_no_speech_timeout) {
                     auto_stop_sent = true;
                     let _ = proxy.send_event(AppEvent::Session(SessionEvent::AutoStop));
                 }

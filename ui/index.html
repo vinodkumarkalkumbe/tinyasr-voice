@@ -808,6 +808,17 @@
         </div>
       </div>
       <div class="field">
+        <label for="maxListenSelect">Max listening duration (safety auto-stop)</label>
+        <select id="maxListenSelect">
+          <option value="30">30 seconds</option>
+          <option value="60">60 seconds (recommended)</option>
+          <option value="120">2 minutes</option>
+          <option value="300">5 minutes</option>
+          <option value="0">Off (no limit)</option>
+        </select>
+        <div class="hint">Automatically stops and transcribes at this limit so the mic never stays open indefinitely.</div>
+      </div>
+      <div class="field">
         <label for="contextInput">Custom vocabulary / names (optional context biasing)</label>
         <input type="text" id="contextInput" placeholder="e.g. Pune, Mumbai, Kubernetes, पुणे, नमस्कार" />
         <div class="hint">Biases recognition toward proper nouns, technical terms, or regional words.</div>
@@ -1057,7 +1068,8 @@
     const sc = (config && config.shortcut) || 'Ctrl+Shift+Space';
     $('cancelBtn').classList.toggle('hidden', phase !== 'listening');
     $('timerLabel').classList.toggle('hidden', phase !== 'listening');
-    $('timerLabel').textContent = fmtTime(elapsed_sec);
+    const maxSec = (config && typeof config.max_listen_sec === 'number') ? config.max_listen_sec : 60;
+    $('timerLabel').textContent = maxSec > 0 ? `${fmtTime(elapsed_sec)} / ${fmtTime(maxSec)}` : fmtTime(elapsed_sec);
 
     const stageHint = $('stageHint');
     stageHint.textContent = '';
@@ -1089,6 +1101,7 @@
       if (document.activeElement !== $('shortcutInput')) $('shortcutInput').value = config.shortcut || 'Ctrl+Shift+Space';
       if (document.activeElement !== $('contextInput')) $('contextInput').value = config.context_bias || '';
       $('silenceSelect').value = String(config.auto_stop_silence_sec ?? 2.0);
+      $('maxListenSelect').value = String(config.max_listen_sec ?? 60);
       $('beamSelect').value = String(config.beam_width ?? 4);
       $('optAutoPaste').checked = !!config.auto_paste;
       $('optRestoreClip').checked = !!config.restore_clipboard;
@@ -1276,7 +1289,8 @@
     setLevel(rms, elapsed) {
       if (typeof elapsed === 'number') {
         state.elapsed_sec = elapsed;
-        $('timerLabel').textContent = fmtTime(elapsed);
+        const maxSec = (state.config && typeof state.config.max_listen_sec === 'number') ? state.config.max_listen_sec : 60;
+        $('timerLabel').textContent = maxSec > 0 ? `${fmtTime(elapsed)} / ${fmtTime(maxSec)}` : fmtTime(elapsed);
       }
       updateWave(rms || 0);
     },
@@ -1378,6 +1392,9 @@
   $('refreshDevicesBtn').addEventListener('click', () => send('refresh_devices'));
   $('silenceSelect').addEventListener('change', (e) => {
     send('update_config', { patch: { auto_stop_silence_sec: parseFloat(e.target.value) } });
+  });
+  $('maxListenSelect').addEventListener('change', (e) => {
+    send('update_config', { patch: { max_listen_sec: parseInt(e.target.value, 10) } });
   });
   $('beamSelect').addEventListener('change', (e) => {
     send('update_config', { patch: { beam_width: parseInt(e.target.value, 10) } });
